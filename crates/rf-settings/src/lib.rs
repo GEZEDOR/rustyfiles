@@ -1965,6 +1965,7 @@ pub struct Settings {
     pub terminal_profile: String,
     /// Windows Terminal's arguments written by hand ("Custom…" in its menu), in place of a profile; empty: none.
     pub terminal_arguments: String,
+    pub inalterm_scripts: bool,
     /// The program "Edit" (F4) opens files with: empty is Notepad (Discord, 2026-11-23: "select an alternative editor (e.g. Sublime
     /// Text, Notepad++, VS Code)").
     pub text_editor_path: String,
@@ -2775,6 +2776,7 @@ impl Default for Settings {
             terminal_path: String::new(),
             terminal_profile: String::new(),
             terminal_arguments: String::new(),
+            inalterm_scripts: false,
             text_editor_path: String::new(),
             git_path: String::new(),
             git_integration: true,

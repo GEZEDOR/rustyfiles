@@ -841,8 +841,13 @@ fn remove(id: String, cx: &mut App) {
                 }
             }
             // (a terminal that is gone is not left as the one chosen: back to the automatic choice)
-            if gone && rf_win::shell::is_inalterm(&cx.global::<crate::settings::Settings>().terminal_path) {
-                crate::settings::update(cx, |s| s.choose_terminal(String::new()));
+            if gone {
+                crate::settings::update(cx, |s| {
+                    s.inalterm_scripts = false;
+                    if rf_win::shell::is_inalterm(&s.terminal_path) {
+                        s.choose_terminal(String::new());
+                    }
+                });
             }
             cx.refresh_windows();
         });
@@ -1165,7 +1170,7 @@ fn check_one(id: String, cx: &mut App) {
 
 /// The settings of an installed add-on, under the cards when its "Settings" button is on, and always while Settings' search reads
 /// the pages (so they are found by name: an add-on's settings belong to the search only while it is installed).
-fn addon_settings(id: &str, info: Option<&AddonInfo>, p: &Palette, cx: &mut App) -> Vec<AnyElement> {
+fn addon_settings(id: &str, info: Option<&AddonInfo>, _installed: &addons::Installed, p: &Palette, cx: &mut App) -> Vec<AnyElement> {
     let mut out = Vec::new();
     match id {
         #[cfg(windows)]
@@ -1219,6 +1224,21 @@ fn addon_settings(id: &str, info: Option<&AddonInfo>, p: &Palette, cx: &mut App)
                     crate::settings::update(cx, |s| s.choose_terminal(if on { String::new() } else { crate::ctx_menu::INALTERM.to_string() }))
                 }),
             ));
+            #[cfg(windows)]
+            {
+                let enabled = cx.global::<crate::settings::Settings>().inalterm_scripts;
+                let compatible = _installed.supports(crate::inalterm_scripts::CAPABILITY);
+                let control = if compatible {
+                    crate::settings_view::switch("addon-inalterm-scripts", p, enabled, move |_, cx| {
+                        crate::settings::update(cx, |s| s.inalterm_scripts = !enabled)
+                    })
+                } else {
+                    div().text_sm().text_color(p.text_secondary).child(t!("Requires a compatible inalterm version")).into_any_element()
+                };
+                out.push(card(p, L::SquareTerminal, t!("Run scripts in inalterm"),
+                    Some(t!("Double-click local .cmd and .bat files to run them in inalterm unless a custom program is set. Use Run in inalterm in the menu for .ps1 and .sh too. Windows file associations stay unchanged.")),
+                    control));
+            }
         }
         "hypersnip" => {
             out.push(heading(p, t!("hypersnip ayarları"), None));
@@ -1733,8 +1753,8 @@ fn addon_row(info: &AddonInfo, p: &Palette, cx: &mut App) -> AnyElement {
     }
     body = body.child(meta).child(div().pt_1().child(footer));
     // its settings, here with the rest of it (only while it is installed)
-    if have.is_some() && has_settings(&id) {
-        body = body.children(addon_settings(&id, Some(info), p, cx));
+    if let Some(installed) = have.as_ref().filter(|_| has_settings(&id)) {
+        body = body.children(addon_settings(&id, Some(info), installed, p, cx));
     }
     frame.child(body).into_any_element()
 }
@@ -2046,9 +2066,9 @@ pub fn page(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
         let manifest = state(cx).manifest.clone().and_then(Result::ok);
         let mut out = Vec::new();
         for id in [crate::hyperdownload::ID, "hypertask", crate::ctx_menu::INALTERM, "hyperdrive"] {
-            if installed_on_page(id, cx).is_some() {
+            if let Some(installed) = installed_on_page(id, cx) {
                 let info = manifest.as_ref().and_then(|m| m.addons.iter().find(|i| i.id == id).cloned());
-                out.extend(addon_settings(id, info.as_ref(), p, cx));
+                out.extend(addon_settings(id, info.as_ref(), &installed, p, cx));
             }
         }
         return out;
@@ -2240,7 +2260,7 @@ mod tests {
             assert!(file.sha256.len() == 64 && file.sha256.bytes().all(|b| b.is_ascii_hexdigit()));
         }
         assert_ne!(info.files["x64"].sha256, info.files["arm64"].sha256);
-        let mut have = crate::addons::Installed { version: "0.0.1".into(), exe: "rclone.exe".into() };
+        let mut have = crate::addons::Installed { version: "0.0.1".into(), exe: "rclone.exe".into(), capabilities: Vec::new() };
         assert!(super::newer_than_installed(info, Some(&have)));
         have.version = info.version.clone();
         assert!(!super::newer_than_installed(info, Some(&have)));

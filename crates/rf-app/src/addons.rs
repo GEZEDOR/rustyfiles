@@ -30,6 +30,8 @@ pub struct AddonInfo {
     pub id: String,
     pub name: String,
     pub version: String,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
     pub license: String,
     /// The source code (shown as a link).
     pub source: String,
@@ -105,6 +107,14 @@ pub struct Installed {
     pub version: String,
     /// The program to start, relative to the version's folder.
     pub exe: String,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+}
+
+impl Installed {
+    pub fn supports(&self, capability: &str) -> bool {
+        self.capabilities.iter().any(|c| c == capability)
+    }
 }
 
 /// This machine's processor as the list names it.
@@ -510,6 +520,11 @@ pub fn program(id: &str) -> Option<PathBuf> {
     Some(dir_of(id)?.join(&i.version).join(&i.exe))
 }
 
+pub fn program_with_capability(id: &str, capability: &str) -> Option<PathBuf> {
+    let i = installed(id)?;
+    i.supports(capability).then(|| dir_of(id).map(|dir| dir.join(&i.version).join(&i.exe))).flatten()
+}
+
 /// Whether `a` is a newer version than `b` (dotted numbers; a part that is not a number counts as 0).
 pub fn newer(a: &str, b: &str) -> bool {
     let parts = |v: &str| -> Vec<u64> { v.trim_start_matches('v').split(['.', '-']).take(3).map(|p| p.parse().unwrap_or(0)).collect() };
@@ -887,7 +902,7 @@ pub fn install(info: &AddonInfo, progress: &dyn Fn(u64, u64), cancelled: &dyn Fn
     if package != staging {
         let _ = std::fs::remove_dir_all(&staging);
     }
-    let now = Installed { version: info.version.clone(), exe };
+    let now = Installed { version: info.version.clone(), exe, capabilities: info.capabilities.clone() };
     std::fs::write(dir.join(INSTALLED), serde_json::to_vec_pretty(&now).unwrap_or_default()).map_err(|e| e.to_string())?;
     // the older versions (one still running keeps its files until it ends: what cannot be removed now is left)
     if let Ok(rd) = std::fs::read_dir(&dir) {
@@ -1432,7 +1447,7 @@ mod tests {
         let zip = tmp.join("demo.zip");
         rf_archive::compress(&[src.join("demo.exe")], &zip, rf_archive::Format::Zip, 5, &mut |_| {}, &|| false).unwrap();
         let sha: String = Sha256::digest(std::fs::read(&zip).unwrap()).iter().map(|b| format!("{b:02x}")).collect();
-        let mut info = AddonInfo { id: "demo".into(), name: "Demo".into(), version: "0.1.0".into(), license: "MIT".into(), source: String::new(), extension: None, files: Default::default(), experimental: false, by: None, author: None, icon: None, summary: None, description: None, usage: None, screenshots: Vec::new(), uninstall: None };
+        let mut info = AddonInfo { id: "demo".into(), name: "Demo".into(), version: "0.1.0".into(), capabilities: Vec::new(), license: "MIT".into(), source: String::new(), extension: None, files: Default::default(), experimental: false, by: None, author: None, icon: None, summary: None, description: None, usage: None, screenshots: Vec::new(), uninstall: None };
         info.files.insert(arch().into(), FileRef { url: zip.display().to_string(), sha256: "00".into(), size: 0 });
         let err = install(&info, &|_, _| {}, &|| false).unwrap_err();
         assert!(err.contains("SHA-256"), "{err}");

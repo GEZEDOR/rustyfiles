@@ -9470,6 +9470,10 @@ impl FolderView {
             // the system's photo viewer, so the arrows in it (and on it) step through the folder it lies in
             crate::workspace::open_in_quick_look(path, e.size);
         } else {
+            #[cfg(windows)]
+            if cx.global::<crate::settings::Settings>().inalterm_scripts && crate::inalterm_scripts::is_batch(&path) {
+                return crate::inalterm_scripts::open_default(path, self.sort.key, self.sort.dir == SortDir::Asc, cx);
+            }
             open_in_background_sorted(path, self.sort.key, self.sort.dir == SortDir::Asc, cx);
         }
     }

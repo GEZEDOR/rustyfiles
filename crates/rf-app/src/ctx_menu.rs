@@ -506,6 +506,8 @@ impl FolderView {
         let target_dir = if single_dir { items[0].clone() } else { dir.to_path_buf() };
         let prefs = cx.global::<crate::settings::Settings>();
         let (mp, show_flatten, explorer_theme) = (prefs.menu.clone(), prefs.show_flatten, prefs.windows_file_explorer_theme);
+        #[cfg(windows)]
+        let script_enabled = prefs.inalterm_scripts;
         let mut v: Vec<Item> = Vec::new();
 
         let open_icon = if explorer_theme {
@@ -562,6 +564,16 @@ impl FolderView {
         }
         // the commands of the file's own type go here, right below Open (see `raise`)
         let mut type_at = v.len();
+        #[cfg(windows)]
+        if !self.is_picking() && script_enabled && !single_dir && !in_archive && items.len() == 1
+            && crate::inalterm_scripts::is_script(&items[0])
+        {
+            let script = items[0].clone();
+            v.push(Item::action(t!("Run in inalterm"), icon(L::SquareTerminal), act(me, move |_, window, cx| {
+                crate::inalterm_scripts::run_explicit(script.clone(), window, cx)
+            })));
+            type_at = v.len();
+        }
         if single_dir || single_archive {
             let opened = if single_archive { items[0].clone() } else { target_dir.clone() };
             let (a, bg, b) = (opened.clone(), opened.clone(), opened);

@@ -114,7 +114,9 @@ pub(crate) fn run_explicit(path: PathBuf, window: &mut Window, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{CAPABILITY, is_batch, is_script, safe_local_script, script_args, should_try_default};
+    use std::ffi::OsString;
+    use std::path::Path;
 
     #[test]
     fn only_batch_files_use_default_launch() {

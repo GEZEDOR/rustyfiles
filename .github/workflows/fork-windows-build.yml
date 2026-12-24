@@ -1,0 +1,34 @@
+name: Windows preview build
+on:
+  push:
+    branches: [build-copy-results-v1.3.4]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    if: github.repository == 'GEZEDOR/rustyfiles'
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test duplicate export
+        run: cargo test --release --locked -p rf-app copied_results
+      - name: Build Windows preview
+        run: cargo build --release --locked -p rf-app -p rf-dialog -p rf-shellguard -p rf-elevate -p rf-launcher
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustyfiles-windows-x64-preview
+          path: |
+            target/release/rustyfiles.exe
+            target/release/directlook.exe
+            target/release/rustyfiles-shellguard.exe
+            target/release/rustyfiles-elevated.exe
+            target/release/rustyfiles-launcher.exe
+            target/release/rustyfiles_dialog.dll
+            LICENSE
+          if-no-files-found: error
+          retention-days: 7

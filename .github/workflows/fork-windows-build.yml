@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Test duplicate export
-        run: cargo test --release --locked -p rf-app copied_results_include_every_group_and_selection
+        run: cargo test --release --locked -p rf-app copied_results
       - name: Build Windows preview
         run: cargo build --release --locked -p rf-app -p rf-dialog -p rf-shellguard -p rf-elevate -p rf-launcher
       - uses: actions/upload-artifact@v4

@@ -20,6 +20,30 @@ use crate::theme::{self, Palette};
 
 const ROW_H: f32 = 30.;
 
+fn results_json(folder: &Path, out: &Outcome, ticks: &[Vec<bool>]) -> String {
+    let groups: Vec<_> = out.groups.iter().enumerate().map(|(gi, g)| {
+        let files: Vec<_> = g.files.iter().enumerate().map(|(fi, d)| {
+            let selected = ticks.get(gi).and_then(|t| t.get(fi)).copied().unwrap_or(false);
+            let links: Vec<_> = d.links.iter().map(|p| p.to_string_lossy()).collect();
+            serde_json::json!({
+                "path": d.path.to_string_lossy(),
+                "modified_unix_ms": format::filetime_to_unix_ms(d.modified),
+                "selected": selected,
+                "protected": d.protected,
+                "hard_links": links,
+                "reclaimable_if_recycled_bytes": if d.links.is_empty() { g.size } else { 0 },
+            })
+        }).collect();
+        serde_json::json!({ "group": gi + 1, "file_size_bytes": g.size, "reclaimable_bytes": g.wasted(), "files": files })
+    }).collect();
+    serde_json::json!({
+        "folder": folder.to_string_lossy(),
+        "skipped_files": out.skipped,
+        "potential_reclaimable_bytes": out.groups.iter().map(|g| g.wasted()).sum::<u64>(),
+        "groups": groups,
+    }).to_string()
+}
+
 fn unchanged_after_confirmation(
     ticked: Vec<(PathBuf, u64, u64, u64)>,
     unchanged: impl Fn(&Path, u64, u64) -> bool,
@@ -131,6 +155,20 @@ impl DupesView {
             State::Done { out, .. } => Some(out),
             _ => None,
         }
+    }
+
+    fn copy_results(&mut self, cx: &mut Context<Self>) {
+        let State::Done { folder, out } = &self.state else { return };
+        if out.groups.is_empty() { return; }
+        let (folder, out, ticks) = (folder.clone(), out.clone(), self.ticks.clone());
+        cx.spawn(async move |this, cx| {
+            let text = cx.background_spawn(async move { results_json(&folder, &out, &ticks) }).await;
+            let _ = this.update(cx, |v, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                v.note = Some(t!("Sonuçlar panoya kopyalandı").to_string());
+                cx.notify();
+            });
+        }).detach();
     }
 
     fn toggle(&mut self, gi: usize, fi: usize, cx: &mut Context<Self>) {
@@ -467,6 +505,7 @@ impl DupesView {
         };
         let has = !out.groups.is_empty();
         let bar = h_flex()
+            .flex_wrap()
             .px_3()
             .py_2()
             .gap_2()
@@ -480,6 +519,7 @@ impl DupesView {
                 d.child(btn("dup-newest", p, t!("En yenisini sakla"), false, true).on_click(cx.listener(|v, _, _, cx| v.keep_all(true, cx))))
                     .child(btn("dup-oldest", p, t!("En eskisini sakla"), false, true).on_click(cx.listener(|v, _, _, cx| v.keep_all(false, cx))))
             })
+            .when(has, |d| d.child(btn("dup-copy-results", p, t!("Sonuçları kopyala"), false, true).on_click(cx.listener(|v, _, _, cx| v.copy_results(cx)))))
             .child(btn("dup-again", p, t!("Yeniden ara"), false, true).on_click(cx.listener(|v, _, _, cx| v.start(cx))))
             .when(has, |d| {
                 d.child(btn("dup-recycle", p, recycle_label, true, can_recycle).when(can_recycle, |b| b.on_click(cx.listener(|v, _, window, cx| v.recycle(window, cx)))))
@@ -581,8 +621,8 @@ impl DupesView {
 #[cfg(test)]
 mod tests {
     // (not `super::*`: gpui's `test` macro would take the place of `#[test]`)
-    use super::{keep_in, keep_newest, keep_oldest, may_tick, spare_system, unchanged_after_confirmation};
-    use rf_win::duplicates::Dup;
+    use super::{keep_in, keep_newest, keep_oldest, may_tick, results_json, spare_system, unchanged_after_confirmation};
+    use rf_win::duplicates::{Dup, Group, Outcome};
     use std::path::{Path, PathBuf};
 
     fn dup(path: &str, modified: u64) -> Dup {
@@ -591,6 +631,36 @@ mod tests {
 
     fn guarded(path: &str, modified: u64) -> Dup {
         Dup { protected: true, ..dup(path, modified) }
+    }
+
+    #[test]
+    fn copied_results_include_every_group_and_selection() {
+        let mut linked = dup(r"C:\backup\a.dll", 116444736000000000);
+        linked.links.push(r"C:\backup\alias.dll".into());
+        let out = Outcome {
+            groups: vec![
+                Group { size: 10, files: vec![guarded(r"C:\Windows\a.dll", 116444736000000000), dup(r"C:\Users\me\a.dll", 116444736000000000)] },
+                Group { size: 20, files: vec![linked, dup(r"C:\other\b.dll", 116444736000000000)] },
+            ],
+            skipped: 3,
+            cancelled: false,
+        };
+        let text = results_json(Path::new(r"C:\"), &out, &[vec![false, true], vec![false, true]]);
+        let report: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(report["folder"], r"C:\");
+        assert_eq!(report["skipped_files"], 3);
+        assert_eq!(report["potential_reclaimable_bytes"], 30);
+        let groups = report["groups"].as_array().unwrap();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0]["files"][0]["path"], r"C:\Windows\a.dll");
+        assert_eq!(groups[0]["files"][0]["protected"], true);
+        assert_eq!(groups[0]["files"][0]["selected"], false);
+        assert_eq!(groups[0]["files"][1]["selected"], true);
+        assert_eq!(groups[1]["group"], 2);
+        assert_eq!(groups[1]["file_size_bytes"], 20);
+        assert_eq!(groups[1]["files"][0]["hard_links"][0], r"C:\backup\alias.dll");
+        assert_eq!(groups[1]["files"][0]["reclaimable_if_recycled_bytes"], 0);
+        assert_eq!(groups[1]["files"][1]["reclaimable_if_recycled_bytes"], 20);
     }
 
     #[test]

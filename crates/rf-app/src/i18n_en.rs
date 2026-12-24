@@ -3629,6 +3629,7 @@ pub const EN: &[(&str, &str)] = &[
     ("{n} öğeyi Geri Dönüşüm Kutusu'na taşı ({size})", "Move {n} to the Recycle Bin ({size})"),
     ("En yenisini sakla", "Keep the newest"),
     ("En eskisini sakla", "Keep the oldest"),
+    ("Sonuçları kopyala", "Copy results"),
     ("Yeniden ara", "Search again"),
     ("{size} boşaltılabilir", "{size} could be freed"),
     ("+1 sabit bağlantı", "+1 hard link"),

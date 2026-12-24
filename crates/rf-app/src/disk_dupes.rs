@@ -44,6 +44,36 @@ fn results_json(folder: &Path, out: &Outcome, ticks: &[Vec<bool>]) -> String {
     }).to_string()
 }
 
+fn csv_field(value: &str) -> String {
+    format!("\"{}\"", value.replace('"', "\"\""))
+}
+
+fn results_csv(folder: &Path, out: &Outcome, ticks: &[Vec<bool>]) -> String {
+    let mut csv = String::from("\u{feff}group,path,file_size_bytes,modified_unix_ms,selected,protected,hard_links,reclaimable_if_recycled_bytes,group_reclaimable_bytes,scan_folder,skipped_files\r\n");
+    let folder = csv_field(&folder.to_string_lossy());
+    for (gi, g) in out.groups.iter().enumerate() {
+        for (fi, d) in g.files.iter().enumerate() {
+            let selected = ticks.get(gi).and_then(|t| t.get(fi)).copied().unwrap_or(false);
+            let links: Vec<_> = d.links.iter().map(|p| p.to_string_lossy()).collect();
+            let links = serde_json::to_string(&links).unwrap_or_default();
+            csv.push_str(&format!(
+                "{},{},{},{},{},{},{},{},{},{},{}\r\n",
+                gi + 1, csv_field(&d.path.to_string_lossy()), g.size,
+                format::filetime_to_unix_ms(d.modified), selected, d.protected, csv_field(&links),
+                if d.links.is_empty() { g.size } else { 0 }, g.wasted(), folder, out.skipped,
+            ));
+        }
+    }
+    csv
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExportFeedback {
+    Idle,
+    Busy,
+    Done,
+}
+
 fn unchanged_after_confirmation(
     ticked: Vec<(PathBuf, u64, u64, u64)>,
     unchanged: impl Fn(&Path, u64, u64) -> bool,
@@ -79,6 +109,8 @@ pub struct DupesView {
     note: Option<String>,
     /// The ticked files are being checked before the Recycle Bin.
     checking: bool,
+    copy_feedback: ExportFeedback,
+    save_feedback: ExportFeedback,
     /// Copies of these results went to the Recycle Bin (an empty list then says so, not "none found").
     moved: bool,
     _poll: Option<Task<()>>,
@@ -88,7 +120,7 @@ impl EventEmitter<DiskEvent> for DupesView {}
 
 impl DupesView {
     pub fn new(parent: WeakEntity<DiskUsageView>) -> Self {
-        Self { parent, state: State::Idle, ticks: Vec::new(), rows: Vec::new(), scroll: UniformListScrollHandle::new(), note: None, checking: false, moved: false, _poll: None }
+        Self { parent, state: State::Idle, ticks: Vec::new(), rows: Vec::new(), scroll: UniformListScrollHandle::new(), note: None, checking: false, copy_feedback: ExportFeedback::Idle, save_feedback: ExportFeedback::Idle, moved: false, _poll: None }
     }
 
     fn min_bytes(cx: &App) -> u64 {
@@ -159,15 +191,57 @@ impl DupesView {
 
     fn copy_results(&mut self, cx: &mut Context<Self>) {
         let State::Done { folder, out } = &self.state else { return };
-        if out.groups.is_empty() { return; }
+        if out.groups.is_empty() || self.copy_feedback != ExportFeedback::Idle { return; }
         let (folder, out, ticks) = (folder.clone(), out.clone(), self.ticks.clone());
+        self.copy_feedback = ExportFeedback::Busy;
+        cx.notify();
         cx.spawn(async move |this, cx| {
             let text = cx.background_spawn(async move { results_json(&folder, &out, &ticks) }).await;
             let _ = this.update(cx, |v, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
-                v.note = Some(t!("Sonuçlar panoya kopyalandı").to_string());
+                v.copy_feedback = ExportFeedback::Done;
                 cx.notify();
             });
+            cx.background_executor().timer(Duration::from_secs(2)).await;
+            let _ = this.update(cx, |v, cx| {
+                v.copy_feedback = ExportFeedback::Idle;
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    fn save_results(&mut self, cx: &mut Context<Self>) {
+        let State::Done { folder, out } = &self.state else { return };
+        if out.groups.is_empty() || self.save_feedback != ExportFeedback::Idle { return; }
+        let (folder, out, ticks) = (folder.clone(), out.clone(), self.ticks.clone());
+        self.save_feedback = ExportFeedback::Busy;
+        cx.notify();
+        let (tx, rx) = futures::channel::oneshot::channel();
+        let title = t!("CSV kaydet");
+        rf_win::sta::run(move |owner| {
+            let picked = rf_win::dialogs::pick(owner, title, rf_win::dialogs::Pick::Save { filters: &[("CSV (*.csv)", "*.csv")], default_name: "rustyfiles-duplicates.csv" });
+            let _ = tx.send(picked);
+        });
+        cx.spawn(async move |this, cx| {
+            let result = match rx.await {
+                Ok(Some(path)) => Some(cx.background_spawn(async move { std::fs::write(path, results_csv(&folder, &out, &ticks)) }).await),
+                _ => None,
+            };
+            let saved = matches!(&result, Some(Ok(())));
+            let _ = this.update(cx, |v, cx| {
+                v.save_feedback = if saved { ExportFeedback::Done } else { ExportFeedback::Idle };
+                if let Some(Err(e)) = result {
+                    v.note = Some(format!("{}: {e}", t!("CSV kaydedilemedi")));
+                }
+                cx.notify();
+            });
+            if saved {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                let _ = this.update(cx, |v, cx| {
+                    v.save_feedback = ExportFeedback::Idle;
+                    cx.notify();
+                });
+            }
         }).detach();
     }
 
@@ -504,26 +578,42 @@ impl DupesView {
             t!("{n} öğeyi Geri Dönüşüm Kutusu'na taşı ({size})").replace("{n}", &ticked.len().to_string()).replace("{size}", &format::size(ticked_bytes))
         };
         let has = !out.groups.is_empty();
-        let bar = h_flex()
-            .flex_wrap()
+        let copy_label = match self.copy_feedback {
+            ExportFeedback::Idle => t!("Sonuçları kopyala"),
+            ExportFeedback::Busy => t!("Kopyalanıyor…"),
+            ExportFeedback::Done => t!("Sonuçlar kopyalandı!"),
+        };
+        let save_label = match self.save_feedback {
+            ExportFeedback::Idle => t!("CSV kaydet"),
+            ExportFeedback::Busy => t!("CSV kaydediliyor…"),
+            ExportFeedback::Done => t!("CSV kaydedildi!"),
+        };
+        let bar = v_flex()
             .px_3()
             .py_2()
             .gap_2()
-            .items_center()
             .border_b_1()
             .border_color(p.divider)
-            .child(v_flex().flex_1().min_w_0().child(div().text_sm().text_color(p.text).child(summary)).child(
+            .child(v_flex().min_w_0().child(div().text_sm().text_color(p.text).child(summary)).child(
                 div().text_xs().text_color(p.text_tertiary).overflow_hidden().text_ellipsis().whitespace_nowrap().child(folder.to_string_lossy().into_owned()),
             ))
+            .child(h_flex().flex_wrap().gap_2().items_center()
             .when(has, |d| {
                 d.child(btn("dup-newest", p, t!("En yenisini sakla"), false, true).on_click(cx.listener(|v, _, _, cx| v.keep_all(true, cx))))
                     .child(btn("dup-oldest", p, t!("En eskisini sakla"), false, true).on_click(cx.listener(|v, _, _, cx| v.keep_all(false, cx))))
             })
-            .when(has, |d| d.child(btn("dup-copy-results", p, t!("Sonuçları kopyala"), false, true).on_click(cx.listener(|v, _, _, cx| v.copy_results(cx)))))
+            .when(has, |d| {
+                d.child(btn("dup-copy-results", p, copy_label, false, self.copy_feedback == ExportFeedback::Idle)
+                    .min_w(px(116.)).justify_center()
+                    .on_click(cx.listener(|v, _, _, cx| v.copy_results(cx))))
+                    .child(btn("dup-save-results", p, save_label, false, self.save_feedback == ExportFeedback::Idle)
+                    .min_w(px(100.)).justify_center()
+                    .on_click(cx.listener(|v, _, _, cx| v.save_results(cx))))
+            })
             .child(btn("dup-again", p, t!("Yeniden ara"), false, true).on_click(cx.listener(|v, _, _, cx| v.start(cx))))
             .when(has, |d| {
                 d.child(btn("dup-recycle", p, recycle_label, true, can_recycle).when(can_recycle, |b| b.on_click(cx.listener(|v, _, window, cx| v.recycle(window, cx)))))
-            });
+            }));
         let note = self.note.clone().map(|n| div().px_3().py_1().text_xs().text_color(p.text_secondary).border_b_1().border_color(p.divider).child(n));
         let body = if has {
             let pal = p;
@@ -621,7 +711,7 @@ impl DupesView {
 #[cfg(test)]
 mod tests {
     // (not `super::*`: gpui's `test` macro would take the place of `#[test]`)
-    use super::{keep_in, keep_newest, keep_oldest, may_tick, results_json, spare_system, unchanged_after_confirmation};
+    use super::{keep_in, keep_newest, keep_oldest, may_tick, results_csv, results_json, spare_system, unchanged_after_confirmation};
     use rf_win::duplicates::{Dup, Group, Outcome};
     use std::path::{Path, PathBuf};
 
@@ -661,6 +751,28 @@ mod tests {
         assert_eq!(groups[1]["files"][0]["hard_links"][0], r"C:\backup\alias.dll");
         assert_eq!(groups[1]["files"][0]["reclaimable_if_recycled_bytes"], 0);
         assert_eq!(groups[1]["files"][1]["reclaimable_if_recycled_bytes"], 20);
+    }
+
+    #[test]
+    fn copied_results_csv_includes_all_rows_with_selection_and_escaping() {
+        let mut linked = dup(r"C:\backup\a,b.dll", 116444736000000000);
+        linked.links.push(r"C:\backup\alias.dll".into());
+        let out = Outcome {
+            groups: vec![
+                Group { size: 10, files: vec![guarded(r"C:\Windows\a.dll", 116444736000000000), dup(r"C:\Users\me\a.dll", 116444736000000000)] },
+                Group { size: 20, files: vec![linked, dup(r"C:\other\b.dll", 116444736000000000)] },
+            ],
+            skipped: 3,
+            cancelled: false,
+        };
+        let csv = results_csv(Path::new(r"C:\"), &out, &[vec![false, true], vec![false, true]]);
+        let lines: Vec<_> = csv.lines().collect();
+        assert_eq!(lines.len(), 5);
+        assert!(lines[0].starts_with("\u{feff}group,path,"));
+        assert!(lines[1].contains(r#"1,"C:\Windows\a.dll",10,0,false,true,"[]",10,10,"C:\",3"#));
+        assert!(lines[2].contains(",true,false,"));
+        assert!(lines[3].contains(r#"2,"C:\backup\a,b.dll",20,0,false,false,"[""C:\\backup\\alias.dll""]",0,20"#));
+        assert!(lines[4].contains(",true,false,"));
     }
 
     #[test]
